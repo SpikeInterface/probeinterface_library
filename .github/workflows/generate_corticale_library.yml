@@ -1,0 +1,81 @@
+name: Generate Corticale library
+
+on:
+  schedule:
+    - cron: '0 2 * * 1' # Every Monday at 02:00 UTC
+  workflow_dispatch:
+
+# Grant permissions for the job to write to contents (push) and create PRs.
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  build-and-pr:
+    runs-on: ubuntu-latest
+    steps:
+
+      - name: Check out local repository
+        uses: actions/checkout@v4
+
+      # Set up a Python environment
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      #  Clone the latest released version of probeinterface
+      - name: Clone external repositories
+        run: |
+          # probeinterface
+          PROBEINTERFACE_VERSION=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/spikeinterface/probeinterface | head -n 1 | sed 's|.*refs/tags/||')
+          echo "Cloning probeinterface $PROBEINTERFACE_VERSION"
+          git clone --depth 1 --branch "$PROBEINTERFACE_VERSION" https://github.com/spikeinterface/probeinterface ./probeinterface
+
+          # corticale probe maps
+          git clone https://github.com/Corticale/sinaps_probe_maps.git ./sinaps_probe_maps
+
+      - name: Install probeinterface and dependencies
+        run: pip install ./probeinterface matplotlib
+
+      - name: Generate full corticale library and check for changes
+        run: |
+          cd scripts/
+          python generate_corticale.py ../sinaps_probe_maps/ --output-folder ./corticale_library_generated/
+
+          # check for new probes
+          python check_for_new_probes.py ../corticale/ ./corticale_library_generated/
+
+          # check for json changes (except probeinterface version)
+          python check_for_json_changes_in_probes.py ../corticale/ ./corticale_library_generated/ --copy-figures
+          # clean up
+          rm -r corticale_library_generated/
+          cd ..
+          rm -r ./probeinterface
+          rm -r ./sinaps_probe_maps
+
+      - name: Commit changes if any
+        id: commit
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+
+          git add corticale/*
+
+          # Only commit if there are changes
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+            echo "changes=false" >> $GITHUB_OUTPUT
+          else
+            git commit -m "Update json files for corticale probes"
+            echo "changes=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Create pull request to add probes
+        if: steps.commit.outputs.changes == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          title: "Update Corticale json files"
+          body: "This PR updates the Corticale probes in probeinterface library, based on new data from the Corticale/sinaps_probe_maps repository or because of a new ProbeInterface release."
+          branch-suffix: short-commit-hash
+          base: "main"
