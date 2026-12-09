@@ -8,7 +8,7 @@ Builds one probeinterface JSON per probe model, plus a preview PNG with the
 Corticale logo, and writes them to corticale/<model>/. The PNG follows
 generate_image.py, with a tip zoom on single-shank probes. Every dimension
 comes from the Corticale
-technical datasheet and is stored below in two levels:
+technical datasheet and is stored in Corticale/sinaps_probe_maps in two levels:
 
 - ``Arrangement`` describes a single shank. There is one for each electrode
   layout (2 or 4 columns): electrode size, horizontal and vertical pitch,
@@ -33,10 +33,12 @@ Besides model name and manufacturer, each JSON stores the tip of every shank
 and the shank thickness, which a 2D layout cannot show. The IMEC probes in 
 this library do the same.
 
-Run with: uv run scripts/generate_corticale.py
+Run with: uv run scripts/generate_corticale.py <sinaps_probe_maps folder> [--output-folder DIR]
 """
 
+import csv
 import math
+from argparse import ArgumentParser
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -50,7 +52,6 @@ from probeinterface.plotting import plot_probe
 ROOT = Path(__file__).resolve().parent.parent
 LOGO = ROOT / "apps" / "probe-viewer" / "public" / "logos" / "corticale.png"
 MANUFACTURER = "corticale"
-SHANK_THICKNESS_UM = 50.0  # shank (and base) thickness, all models
 BASE_BAND_UM = 50.0  # height of the band joining the shanks at the top (multi-shank, drawing only)
 
 
@@ -119,15 +120,12 @@ class Model:
     """
 
     code: str  # model name, also the folder and file name
-    arrangement: str  # key into ARRANGEMENTS
+    spec: Arrangement  # geometry of each shank
     shanks: int  # number of shanks
     pixels_per_shank: int  # electrodes on each shank
     L2: float  # shank length, measured from the tip
+    thickness: float  # shank (and base) thickness
     W3: float | None = None  # shank pitch, centre to centre (multi-shank only)
-
-    @property
-    def spec(self) -> Arrangement:
-        return ARRANGEMENTS[self.arrangement]
 
     @property
     def rows(self) -> int:
@@ -141,20 +139,35 @@ class Model:
         return float(shank * self.W3) if self.shanks > 1 else 0.0
 
 
-# Electrode-array arrangements, from the technical datasheet.
-ARRANGEMENTS = {
-    "2col": Arrangement(columns=2, Ew=15, Hp=27, Vp=30.33, Rw=23, Rgw=8, Rgh=13, d_tip=185, W2=88),
-    "4col": Arrangement(columns=4, Ew=15, Hp=27, Vp=30.33, Rw=36, Rgw=8, Rgh=13, d_tip=300, W2=156),
-}
-
-# Probe models, from the technical datasheet: all SiNAPS Generation II.
-MODELS = [
-    Model("M0001", "2col", shanks=1, pixels_per_shank=256, L2=5920),
-    Model("M0002", "2col", shanks=4, pixels_per_shank=256, L2=5800, W3=560),
-    Model("M0003", "2col", shanks=1, pixels_per_shank=512, L2=9706),
-    Model("M0004", "2col", shanks=8, pixels_per_shank=128, L2=5070, W3=300),
-    Model("M0005", "4col", shanks=1, pixels_per_shank=512, L2=6900),
-]
+def load_models(data_folder: Path) -> list[Model]:
+    """Probe models from arrangements.csv and models.csv."""
+    arrangements = {}
+    with open(data_folder / "arrangements.csv", newline="") as f:
+        for row in csv.DictReader(f):
+            arrangements[row["arrangement"]] = Arrangement(
+                columns=int(row["columns"]),
+                Ew=float(row["Ew"]),
+                Hp=float(row["Hp"]),
+                Vp=float(row["Vp"]),
+                Rw=float(row["Rw"]),
+                Rgw=float(row["Rgw"]),
+                Rgh=float(row["Rgh"]),
+                d_tip=float(row["d_tip"]),
+                W2=float(row["W2"]),
+            )
+    with open(data_folder / "models.csv", newline="") as f:
+        return [
+            Model(
+                code=row["model"],
+                spec=arrangements[row["arrangement"]],
+                shanks=int(row["shanks"]),
+                pixels_per_shank=int(row["pixels_per_shank"]),
+                L2=float(row["L2"]),
+                thickness=float(row["thickness"]),
+                W3=float(row["W3"]) if row["W3"] else None,
+            )
+            for row in csv.DictReader(f)
+        ]
 
 
 def contact_positions(model: Model) -> list[list[float]]:
@@ -232,7 +245,7 @@ def build_probe(model: Model) -> Probe:
         first_index=0,
         description=description(model),
         shank_tips=shank_tips(model),
-        shank_thickness_um=SHANK_THICKNESS_UM,
+        shank_thickness_um=model.thickness,
     )
     return probe
 
@@ -279,12 +292,16 @@ def save_preview(probe: Probe, model: Model, out_file: Path) -> None:
 
 
 def main() -> None:
-    for model in MODELS:
+    parser = ArgumentParser()
+    parser.add_argument("data_folder", type=Path)
+    parser.add_argument("--output-folder", type=Path, default=ROOT / MANUFACTURER)
+    args = parser.parse_args()
+    for model in load_models(args.data_folder):
         probe = build_probe(model)
         group = ProbeGroup()
         group.add_probe(probe)
 
-        out_dir = ROOT / MANUFACTURER / model.code
+        out_dir = args.output_folder / model.code
         out_dir.mkdir(parents=True, exist_ok=True)
         out_file = out_dir / f"{model.code}.json"
         write_probeinterface(out_file, group)
